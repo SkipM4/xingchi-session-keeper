@@ -588,20 +588,35 @@ describe("轮次压缩（每会话最多 N 轮）", () => {
     assert.equal(effectiveLimit(cfg, { softTurns: 20 }, 105), 20) // 学到的值优先
   })
 
-  test("压缩不塌成一轮：尽量保留到目标上限，而非只留最后一轮", () => {
+  test("归档而非丢弃：原生只留 keepRecent 条，旧记录全进 JSON 归档消息", () => {
     reset()
     const opts = { providers: { xingchi: true } }
     const out = onProvider(mkOverflowBody(150), mkCtx("xingchi", opts, "responses"))
-    assert.ok(repliesOf(out) >= 40, "应尽量保留到接近目标，实际只有 " + repliesOf(out))
-    assert.ok(repliesOf(out) <= 60)
+    // 原生保留 recent（默认 24），其余压进归档；原生回复条数不再逼近上限
+    assert.ok(repliesOf(out) <= 24, "原生应只留 keepRecent，实际 " + repliesOf(out))
+    const arch = out.input.find((m) => Array.isArray(m.content) && m.content[0]?.text?.includes("Archived conversation records"))
+    assert.ok(arch, "必须有归档消息")
+    const records = JSON.parse(arch.content[0].text.slice(arch.content[0].text.indexOf("{"))).items
+    assert.ok(records.length > 100, "旧记录应全部保留在归档里，实际 " + records.length)
+    // 早期内容仍在（归档），没丢
+    assert.ok(JSON.stringify(records).includes("q0"))
+    assert.ok(JSON.stringify(out.input).includes("q149"), "最新内容仍在原生历史里")
   })
 
-  test("压缩后不减掉未超阈值的对话内容（66 轮只压必要的 1 轮）", () => {
+  test("重复请求不嵌套归档：已有归档会被合并", () => {
     reset()
     const opts = { providers: { xingchi: true } }
-    const out = onProvider(mkOverflowBody(66), mkCtx("xingchi", opts, "responses"))
-    assert.ok(repliesOf(out) <= 65)
-    assert.ok(repliesOf(out) >= 55, "只超 1 轮应基本全保留，实际 " + repliesOf(out))
+    const first = onProvider(mkOverflowBody(120), mkCtx("xingchi", opts, "responses"))
+    const arch1 = first.input.find((m) => Array.isArray(m.content) && m.content[0]?.text?.includes("Archived"))
+    // 模拟归档后再长到 120 轮
+    const more = mkOverflowBody(120).input
+    first.input = first.input.concat(more)
+    const second = onProvider(first, mkCtx("xingchi", opts, "responses"))
+    const arch2 = second.input.find((m) => Array.isArray(m.content) && m.content[0]?.text?.includes("Archived"))
+    assert.notEqual(arch2, arch1)
+    const records = JSON.parse(arch2.content[0].text.slice(arch2.content[0].text.indexOf("{"))).items
+    // 归档里不再嵌套归档消息
+    assert.equal(records.some((r) => Array.isArray(r.content) && r.content[0]?.text?.includes("Archived")), false)
   })
 
   test("maxTurns=0 关闭压缩", () => {

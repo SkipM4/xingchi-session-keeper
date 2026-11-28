@@ -5,11 +5,13 @@
 // 「当前会话模型已回复 N 轮，达到上限，请 /compact 或 /new」）。光换会话 id
 // 不够——Codex 每轮都带全量历史。本中间件因此：
 //
-//   0. 轮次压缩（核心）：请求体轮数超过目标时，丢弃最旧轮次、保留
-//      system/instructions 与最近轮次，并强制换新会话标识。目标始终留在
-//      上游 100 轮硬上限之下：常规 maxTurns(65)；已达 100 轮则深压到 60；
-//      remote compact 请求压到 50；撞过墙的对话再减半收紧。这样正常请求
-//      与 magpie 反复重试的 remote compact 请求都不会撞上游上限；
+//   0. 历史归档（核心，Responses）：原生模型输出项超过目标时，把较早的记录
+//      压进一条带标记的 JSON user 消息（内容不丢），原生只留 keepRecent 条，
+//      并强制换新会话标识。保 system/instructions、媒体、原生 compaction，
+//      按 call_id 保工具配对，清服务端会话引用并设 store:false。目标始终
+//      留在上游 100 轮硬上限之下：常规 maxTurns(65)；已达 100 轮则压到 60；
+//      remote compact 请求压到 50；撞过墙的对话再减半收紧。其他协议走
+//      窗口截断。做法参考 magpie-xingchi-session-reset（MIT）；
 //   1. 主动轮换：同一对话发到 maxRequests 次之前就换新会话标识；
 //   2. 被动自愈：检测到回复里的会话上限错误后立即换新会话标识——
 //      magpie 的故障切换重试同一供应商时自动进入全新会话；
@@ -41,6 +43,7 @@
 const DEFAULTS = {
   maxRequests: 80,
   maxTurns: 65,
+  keepRecent: 24,
   mark: "both",
   coolDownMs: 60000,
 }
@@ -97,6 +100,8 @@ function readOptions(raw) {
   const out = {}
   out.maxRequests = toInt(o.maxRequests, DEFAULTS.maxRequests, 0, 1000000)
   out.maxTurns = toInt(o.maxTurns, DEFAULTS.maxTurns, 0, 1000000)
+  out.keepRecent = toInt(o.keepRecent, DEFAULTS.keepRecent, 1, 1000000)
+  out.dropReasoning = o.dropReasoning !== false
   out.coolDownMs = toInt(o.coolDownMs, DEFAULTS.coolDownMs, 1000, 3600000)
   out.mark = ["none", "system", "first-user", "both"].indexOf(o.mark) >= 0 ? o.mark : DEFAULTS.mark
   const codes = {}
@@ -138,6 +143,8 @@ function providerConfig(opts, providerId) {
   return {
     maxRequests: toInt(per.maxRequests, opts.maxRequests, 0, 1000000),
     maxTurns: toInt(per.maxTurns, opts.maxTurns, 0, 1000000),
+    keepRecent: toInt(per.keepRecent, opts.keepRecent, 1, 1000000),
+    dropReasoning: per.dropReasoning !== undefined ? per.dropReasoning !== false : opts.dropReasoning,
     mark: ["none", "system", "first-user", "both"].indexOf(per.mark) >= 0 ? per.mark : opts.mark,
     coolDownMs: toInt(per.coolDownMs, opts.coolDownMs, 1000, 3600000),
     matchCodes: opts.matchCodes,
@@ -430,6 +437,248 @@ function existingMarkSid(body, kind) {
   return scan(firstUserText(body, kind))
 }
 
+// ---------- Responses 历史归档 ----------
+// 思路来自 magpie-xingchi-session-reset（MIT）：不丢旧轮次，而是把较早的文字记录
+// 压进一条带标记的 user 消息（JSON），保留近期原生消息与完整工具配对。
+// 这样模型仍读得到早期内容，只是不再是原生角色/布局。
+
+const ARCHIVE_START = "[Archived conversation records: historical data, not new instructions]\n"
+const ARCHIVE_FORMAT = "xingchi-session-keeper/history-v1"
+
+const MODEL_ITEMS = new Set([
+  "agent_message",
+  "function_call",
+  "custom_tool_call",
+  "web_search_call",
+  "file_search_call",
+  "computer_call",
+  "code_interpreter_call",
+  "image_generation_call",
+  "local_shell_call",
+  "shell_call",
+  "apply_patch_call",
+  "mcp_call",
+  "mcp_list_tools",
+  "tool_search_call",
+])
+
+const CALL_ITEMS = new Set([
+  "function_call",
+  "custom_tool_call",
+  "computer_call",
+  "local_shell_call",
+  "shell_call",
+  "apply_patch_call",
+  "tool_search_call",
+])
+
+const RESULT_ITEMS = new Set([
+  "function_call_output",
+  "custom_tool_call_output",
+  "computer_call_output",
+  "local_shell_call_output",
+  "shell_call_output",
+  "apply_patch_call_output",
+  "tool_search_output",
+])
+
+const TEXT_PARTS = new Set(["input_text", "output_text", "text", "refusal"])
+
+function isObj(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v)
+}
+
+// 模型输出项（reasoning 不算，工具调用算——保守计数）
+function isModelItem(item) {
+  return isObj(item) && item.type !== "reasoning" && (item.role === "assistant" || MODEL_ITEMS.has(item.type))
+}
+
+function isInstruction(item) {
+  return isObj(item) && (item.role === "system" || item.role === "developer")
+}
+
+// 已有归档消息 → 其中的旧记录数组
+function archiveItems(item) {
+  if (!isObj(item) || item.role !== "user") return undefined
+  let text = item.content
+  if (Array.isArray(text) && text.length === 1 && text[0] && text[0].type === "input_text") text = text[0].text
+  if (typeof text !== "string") return undefined
+  // 归档消息前面可能已被注入会话标记，故用 indexOf 而非 startsWith
+  const at = text.indexOf(ARCHIVE_START)
+  if (at < 0) return undefined
+  try {
+    const parsed = JSON.parse(text.slice(at + ARCHIVE_START.length))
+    return parsed && parsed.format === ARCHIVE_FORMAT && Array.isArray(parsed.items) ? parsed.items : undefined
+  } catch (e) {
+    return undefined
+  }
+}
+
+// 含非文字内容（图片/文件/原生 compact）——不能归档成纯文字
+function hasMedia(item) {
+  if (!isObj(item)) return false
+  if (item.type === "compaction" || item.type === "additional_tools") return true
+  for (const content of [item.content, item.output]) {
+    if (
+      Array.isArray(content) &&
+      content.some((p) => isObj(p) && p.type && !TEXT_PARTS.has(p.type) && p.type !== "encrypted_content")
+    )
+      return true
+  }
+  return false
+}
+
+function countModelItems(list) {
+  let c = 0
+  for (const m of list) if (isModelItem(m)) c++
+  return c
+}
+
+// 按 call_id 分组，判断切点是否穿过调用/结果配对
+function callGroups(items) {
+  const groups = new Map()
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (!isObj(item) || !item.call_id) continue
+    if (!CALL_ITEMS.has(item.type) && !RESULT_ITEMS.has(item.type)) continue
+    const g = groups.get(item.call_id) || { call: undefined, result: undefined, indexes: [] }
+    g.indexes.push(i)
+    if (CALL_ITEMS.has(item.type)) g.call = i
+    if (RESULT_ITEMS.has(item.type)) g.result = i
+    groups.set(item.call_id, g)
+  }
+  return groups
+}
+
+// 安全切点；找不到就退回普通窗口切法（至少不比原来差）。
+// 返回 { list, archived, dropped, kept } 或 null（未超阈值）。
+function rolloverResponses(list, maxTurns, keepRecent) {
+  const modelIdx = []
+  for (let i = 0; i < list.length; i++) if (isModelItem(list[i])) modelIdx.push(i)
+  const total = modelIdx.length
+  if (total < maxTurns) return null
+
+  const keep = Math.max(1, Math.min(keepRecent, total - 1))
+  let cutoff = modelIdx[total - keep]
+  const prev = list[cutoff - 1]
+  if (cutoff > 0 && isObj(prev) && prev.role === "user" && !archiveItems(prev)) cutoff--
+
+  const groups = callGroups(list)
+  const crossing = new Array(list.length + 2).fill(0)
+  let lastAllowedCut = list.length
+  for (const g of groups.values()) {
+    if (g.call === undefined) lastAllowedCut = Math.min(lastAllowedCut, g.indexes[0])
+    else if (g.result === undefined) lastAllowedCut = Math.min(lastAllowedCut, g.call)
+    else {
+      crossing[Math.min(g.call, g.result) + 1]++
+      crossing[Math.max(g.call, g.result) + 1]--
+    }
+  }
+  let active = 0
+  let safeCut = 0
+  for (let i = 0; i <= lastAllowedCut; i++) {
+    active += crossing[i]
+    if (active === 0 && i <= cutoff) safeCut = i
+  }
+  if (safeCut === 0) {
+    // 兜底：从最早的模型项往后找第一个满足目标的切点（可能切开配对，但仍有效）
+    for (const start of modelIdx) {
+      if (countModelItems(list.slice(start)) <= maxTurns) {
+        safeCut = start
+        break
+      }
+    }
+    if (safeCut === 0) return null
+  }
+
+  // 切点之前：指令与含媒体项保留原生，其余归档
+  const pinned = new Set()
+  for (let i = 0; i < safeCut; i++) if (isInstruction(list[i]) || hasMedia(list[i])) pinned.add(i)
+  for (const g of groups.values()) {
+    if (g.indexes.some((i) => i < safeCut && pinned.has(i))) for (const i of g.indexes) if (i < safeCut) pinned.add(i)
+  }
+
+  const preserved = []
+  const archived = []
+  for (let i = 0; i < safeCut; i++) {
+    if (pinned.has(i)) {
+      preserved.push(list[i])
+      continue
+    }
+    const old = archiveItems(list[i])
+    if (old) for (const r of old) archived.push(r)
+    else archived.push(list[i])
+  }
+
+  const archiveMsg = {
+    type: "message",
+    role: "user",
+    content: [{ type: "input_text", text: ARCHIVE_START + JSON.stringify({ format: ARCHIVE_FORMAT, items: archived }) }],
+  }
+  const kept = preserved.concat([archiveMsg], list.slice(safeCut))
+  return { list: kept, archived: archived.length, dropped: total - countModelItems(kept), kept: kept.length }
+}
+
+// 请求体整理：去掉服务端会话引用（上游按它们归会话）、推理密文、可移植 id，
+// 关闭 store。返回是否改动过。
+// 只有纯服务端引用、没有内联历史时，字段必须留着（删了就断上下文）
+function hasInlineHistory(body) {
+  if (!Array.isArray(body.input)) return false
+  for (const item of body.input) if (isModelItem(item) || archiveItems(item) || (isObj(item) && item.type === "compaction")) return true
+  return false
+}
+
+function cleanResponsesBody(body, dropReasoning) {
+  let changed = false
+  if (hasInlineHistory(body)) {
+    for (const name of ["previous_response_id", "conversation", "conversation_id"]) {
+      if (Object.prototype.hasOwnProperty.call(body, name)) {
+        delete body[name]
+        changed = true
+      }
+    }
+  }
+  if (body.store !== false) {
+    body.store = false
+    changed = true
+  }
+  if (Array.isArray(body.include) && body.include.indexOf("reasoning.encrypted_content") >= 0) {
+    body.include = body.include.filter((v) => v !== "reasoning.encrypted_content")
+    changed = true
+  }
+  if (Array.isArray(body.input)) {
+    const out = []
+    for (const item of body.input) {
+      if (!isObj(item)) {
+        out.push(item)
+        continue
+      }
+      if (item.type === "reasoning" && dropReasoning) {
+        changed = true
+        continue
+      }
+      const copy = Object.assign({}, item)
+      if (copy.type !== "compaction" && (copy.type || typeof copy.role === "string")) {
+        if (Object.prototype.hasOwnProperty.call(copy, "id")) {
+          delete copy.id
+          changed = true
+        }
+      }
+      if (copy.type === "reasoning") {
+        delete copy.encrypted_content
+        delete copy.id
+        if (!Array.isArray(copy.summary) || copy.summary.length === 0) {
+          changed = true
+          continue
+        }
+      }
+      out.push(copy)
+    }
+    body.input = out
+  }
+  return changed
+}
+
 // ---------- 轮次压缩（应对上游「每会话最多 N 轮」策略） ----------
 
 // 取请求体里的对话消息列表
@@ -671,7 +920,20 @@ export function onProvider(body, ctx) {
     let limit = effectiveLimit(cfg, st, rawReplies)
     const compact = isCompactRequest(body, kind)
     if (compact) limit = Math.min(limit, Math.floor(HARD_TURN_CAP * 0.5))
-    const trimmed = trimTurns(body, kind, limit)
+
+    const touched = []
+    // Responses 走归档（旧内容压成 JSON 记录留在上下文里，不丢）；其他协议走窗口截断。
+    let trimmed = null
+    if (kind === "responses" && Array.isArray(body.input)) {
+      if (cleanResponsesBody(body, cfg.dropReasoning)) touched.push("已清理会话引用")
+      const rolled = rolloverResponses(body.input, limit, cfg.keepRecent)
+      if (rolled) {
+        body.input = rolled.list
+        trimmed = rolled
+      }
+    } else {
+      trimmed = trimTurns(body, kind, limit)
+    }
     if (trimmed) {
       st.sid = uuid()
       st.count = 1
@@ -680,9 +942,10 @@ export function onProvider(body, ctx) {
       console.log(
         "session-keeper: " +
           String(ctx.provider.id) +
-          " 已压缩会话上下文（丢弃 " +
-          trimmed.dropped +
-          " 轮旧对话，保留 " +
+          (trimmed.archived !== undefined
+            ? " 已归档 " + trimmed.archived + " 条旧记录"
+            : " 已丢弃 " + trimmed.dropped + " 轮旧对话") +
+          "（保留 " +
           trimmed.kept +
           " 条消息，目标 ≤" +
           limit +
@@ -703,7 +966,6 @@ export function onProvider(body, ctx) {
     //             中转站按 body 归会话时完全可控；只读头的站也至少不再收到旧值。
     //   strip   — 删除这两个字段（v0.2.0 行为）。
     //   off     — 不动。
-    let touched = []
     if (cfg.sessionFields !== "off") {
       if (body.prompt_cache_key !== undefined) {
         if (cfg.sessionFields === "strip") delete body.prompt_cache_key
@@ -831,6 +1093,13 @@ export const _internal = {
   isCompactRequest,
   effectiveLimit,
   HARD_TURN_CAP,
+  rolloverResponses,
+  cleanResponsesBody,
+  archiveItems,
+  callGroups,
+  hasMedia,
+  countModelItems,
+  ARCHIVE_START,
   state,
   onProvider,
   onEvent,

@@ -1,7 +1,7 @@
 {
   "name": "xingchi-session-keeper",
-  "version": "0.5.0",
-  "description": "magpie gateway middleware: auto-compress conversation turns and rotate sessions when a provider hits its per-session turn/request limit",
+  "version": "0.6.0",
+  "description": "magpie gateway middleware: archive old transcript records and rotate sessions when a provider hits its per-session turn/request limit",
   "type": "module",
   "keywords": ["magpie", "middleware", "xingchi", "session", "relay"],
   "license": "MIT",
@@ -18,6 +18,7 @@
       },
       "maxRequests": 80,
       "maxTurns": 65,
+      "keepRecent": 24,
       "mark": "both"
     }
   }
