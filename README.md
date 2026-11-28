@@ -10,7 +10,7 @@
 
 上游按「会话内模型已回复多少轮」计数（应答里常见「当前会话模型已回复 105 轮，达到上限」）。compact 请求同样带全量历史，所以 magpie 的 remote compact 也会失败。
 
-中间件在每次发往 Responses 供应商前：
+中间件挂两个钩子：`onProvider`（一切发往供应商的请求）与 `onRequest`（路由阶段，专补 remote compact——`onProvider` 收不到它）。两次都过时按请求体去重，只处理一次。每次处理都：
 
 1. **归档旧历史**（`maxTurns` 默认 65，`keepRecent` 默认 24）：原生模型输出项达到阈值即把较早的记录压进一条 `user` 消息，内容为 JSON，带标记 `[Archived conversation records: ...]`。文字照旧留在上下文里，只是不再是原生角色/布局。原生只留最近 `keepRecent` 条。
 2. **保配对**：按 `call_id` 把工具调用与结果绑成组，切点不穿过未完成或跨界的配对。未完成调用留在原生历史。
@@ -42,6 +42,8 @@
 不依赖协议判断（只认字段存在），模型、`tools`、`instructions`、`store`、认证信息等一概不动；未启用的供应商请求原样放行。
 
 ## 版本变更
+
+**0.7.0**：修两个致命 bug——(1) 之前只有 `onProvider`，而 magpie 的 **remote compact 走 `onRequest`**，到不了 `onProvider`，所以普通请求压了几万次、compact 却从未被压、永远带全量历史打上游并 3 连败进冷却；现补 `onRequest` 专处理 compact（路径 `/compact` 或摘要指令命中），`kind` 也改为按请求体形状推断（compact 常无 `ctx.protocol`，原来会退化成 `chat` 去读不存在的 `body.messages` 而不压）。同一 body 被两个钩子都过时用 WeakSet 去重，不会压两遍。
 
 **0.6.0**：核心从「窗口截断（旧轮次直接丢）」改为「归档（旧轮次压成 JSON 记录留在上下文里）」，并整合 `magpie-xingchi-session-reset` 的做法：按 `call_id` 保配对、保留指令/媒体/原生 compaction、清理服务端会话引用、`store:false`、只有服务端引用且无内联历史时不删引用字段。新增 `keepRecent`（默认 24）与 `dropReasoning`。
 

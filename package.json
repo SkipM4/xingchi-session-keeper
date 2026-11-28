@@ -1,6 +1,6 @@
 {
   "name": "xingchi-session-keeper",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "magpie gateway middleware: archive old transcript records and rotate sessions when a provider hits its per-session turn/request limit",
   "type": "module",
   "keywords": ["magpie", "middleware", "xingchi", "session", "relay"],

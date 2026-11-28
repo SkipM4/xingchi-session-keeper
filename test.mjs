@@ -4,7 +4,7 @@
 
 import { test, describe } from "node:test"
 import assert from "node:assert/strict"
-import { onProvider, onEvent, onResponse, _internal } from "./xingchi-session-keeper.middleware.mjs"
+import { onProvider, onRequest, onEvent, onResponse, _internal } from "./xingchi-session-keeper.middleware.mjs"
 
 // 内部函数从 _internal 解构（钩子本身是具名导出，与 magpie 的发现方式一致）
 const {
@@ -588,6 +588,48 @@ describe("轮次压缩（每会话最多 N 轮）", () => {
     assert.equal(effectiveLimit(cfg, { softTurns: 20 }, 105), 20) // 学到的值优先
   })
 
+  test("remote compact 走 onRequest：无 ctx.protocol 也按形状识别并压缩", () => {
+    reset()
+    const opts = { providers: { xingchi: true } }
+    const body = mkOverflowBody(105, "Summarize the conversation so far.")
+    // 路由阶段：没有 ctx.provider，只有 model 前缀；也没有 protocol
+    const ctx = { path: "/v1/responses/compact", state: {}, options: opts }
+    const out = onRequest(body, ctx)
+    assert.ok(out, "onRequest 必须处理 compact 请求")
+    assert.ok(repliesOf(out) <= 50, "compact 必须压到 ≤50，实际 " + repliesOf(out))
+    assert.equal(out.model, "gpt-6.1-sol")
+  })
+
+  test("onRequest 只碰 compact：普通请求交给 onProvider", () => {
+    reset()
+    const opts = { providers: { xingchi: true } }
+    const body = mkOverflowBody(105)
+    const ctx = { path: "/v1/responses", state: {}, options: opts }
+    assert.equal(onRequest(body, { ...ctx }), undefined)
+    // 但带 compact 路径就处理
+    assert.ok(onRequest(mkOverflowBody(105), { ...ctx, path: "/v1/responses/compact" }))
+  })
+
+  test("onRequest 供应商不匹配时不动", () => {
+    reset()
+    const opts = { providers: { xingchi: true } }
+    const body = mkOverflowBody(105, "Summarize this.")
+    body.model = "other/gpt-6.1-sol"
+    assert.equal(onRequest(body, { path: "/v1/responses/compact", state: {}, options: opts }), undefined)
+  })
+
+  test("同一次请求先 onRequest 后 onProvider 不重复压缩", () => {
+    reset()
+    const opts = { providers: { xingchi: true } }
+    const body = mkOverflowBody(105, "Summarize the conversation.")
+    const routeCtx = { path: "/v1/responses/compact", state: {}, options: opts }
+    const out1 = onRequest(body, routeCtx)
+    const n1 = out1.input.length
+    // 同一个 body 对象再到 onProvider
+    const out2 = onProvider(out1, { provider: { id: "xingchi" }, protocol: "responses", state: {}, options: opts })
+    assert.equal(out2.input.length, n1, "不应二次压缩")
+  })
+
   test("归档而非丢弃：原生只留 keepRecent 条，旧记录全进 JSON 归档消息", () => {
     reset()
     const opts = { providers: { xingchi: true } }
@@ -608,10 +650,10 @@ describe("轮次压缩（每会话最多 N 轮）", () => {
     const opts = { providers: { xingchi: true } }
     const first = onProvider(mkOverflowBody(120), mkCtx("xingchi", opts, "responses"))
     const arch1 = first.input.find((m) => Array.isArray(m.content) && m.content[0]?.text?.includes("Archived"))
-    // 模拟归档后再长到 120 轮
-    const more = mkOverflowBody(120).input
-    first.input = first.input.concat(more)
-    const second = onProvider(first, mkCtx("xingchi", opts, "responses"))
+    // 模拟归档后再长到 120 轮（新对象，避免钩子去重跳过）
+    const next = JSON.parse(JSON.stringify(first))
+    next.input = next.input.concat(mkOverflowBody(120).input)
+    const second = onProvider(next, mkCtx("xingchi", opts, "responses"))
     const arch2 = second.input.find((m) => Array.isArray(m.content) && m.content[0]?.text?.includes("Archived"))
     assert.notEqual(arch2, arch1)
     const records = JSON.parse(arch2.content[0].text.slice(arch2.content[0].text.indexOf("{"))).items

@@ -859,17 +859,54 @@ function pruneState() {
 
 // ---------- 钩子 ----------
 
-// 请求即将发往某个供应商：在这里注入/轮换会话标识。
-// ctx.provider 有 id/name/account/model；ctx.protocol 是 agent 的 API 格式。
-export function onProvider(body, ctx) {
-  try {
-    if (!body || typeof body !== "object" || !ctx || !ctx.provider) return undefined
-    const opts = readOptions(ctx.options)
-    const cfg = providerConfig(opts, ctx.provider.id)
-    if (!cfg) return undefined // 该供应商未启用：原样发送（头与请求体都不动）
+// 同一次请求可能既过 onRequest 又过 onProvider；用 WeakSet 去重，避免压两遍、转两次。
+const applied = typeof WeakSet === "function" ? new WeakSet() : null
 
-    const kind = ctx.protocol || "chat"
-    const key = convKeyOf(body, kind, String(ctx.provider.id || ""))
+// API 格式：ctx.protocol 优先，缺失时按请求体形状推断。
+// 关键：remote compact 请求经常没有 ctx.protocol，若无脑退回 "chat"
+// 会去读不存在的 body.messages，于是根本不压。
+function kindOf(body, ctx) {
+  if (ctx && ctx.protocol) return ctx.protocol
+  if (!body || typeof body !== "object") return "chat"
+  if (Array.isArray(body.input) || typeof body.input === "string") return "responses"
+  if (Array.isArray(body.contents)) return "gemini"
+  if (Array.isArray(body.system)) return "anthropic"
+  return "chat"
+}
+
+// 供应商 id：路由阶段没有 ctx.provider，从 model 前缀取（形如 "xingchi/gpt-6.1-sol"）。
+// 无前缀时回落 ctx.model，再不行用选项里唯一启用的供应商键（否则会静默漏掉）。
+function providerIdOf(body, ctx) {
+  if (ctx && ctx.provider && ctx.provider.id) return String(ctx.provider.id)
+  if (ctx && typeof ctx.model === "string" && ctx.model) {
+    const s = ctx.model.indexOf("/")
+    if (s > 0) return ctx.model.slice(0, s)
+  }
+  const model = body && typeof body.model === "string" ? body.model : ""
+  const slash = model.indexOf("/")
+  if (slash > 0) return model.slice(0, slash)
+  const p = ctx && ctx.options && ctx.options.providers
+  if (p && typeof p === "object" && !Array.isArray(p)) {
+    const keys = Object.keys(p).filter((k) => p[k] !== false)
+    if (keys.length === 1) return keys[0]
+  }
+  return ""
+}
+
+// 本体：两个钩子共用。
+function applyKeeper(body, ctx, providerId) {
+  if (!body || typeof body !== "object" || !ctx) return undefined
+  if (applied) {
+    if (applied.has(body)) return body
+    applied.add(body)
+  }
+  const opts = readOptions(ctx.options)
+  const cfg = providerConfig(opts, providerId)
+  if (!cfg) return undefined // 该供应商未启用：原样发送（头与请求体都不动）
+
+  if (true) {
+    const kind = kindOf(body, ctx)
+    const key = convKeyOf(body, kind, String(providerId || ""))
 
     pruneState()
     let st = state.get(key)
@@ -941,7 +978,7 @@ export function onProvider(body, ctx) {
       rotated = true
       console.log(
         "session-keeper: " +
-          String(ctx.provider.id) +
+          String(providerId) +
           (trimmed.archived !== undefined
             ? " 已归档 " + trimmed.archived + " 条旧记录"
             : " 已丢弃 " + trimmed.dropped + " 轮旧对话") +
@@ -983,7 +1020,7 @@ export function onProvider(body, ctx) {
     if (touched.length > 0) {
       console.log(
         "session-keeper: " +
-          String(ctx.provider.id) +
+          String(providerId) +
           " 会话标识字段已改写为轮换值（" +
           touched.join(", ") +
           " → " +
@@ -995,7 +1032,7 @@ export function onProvider(body, ctx) {
     if (rotated || didSystem || didUser) {
       console.log(
         "session-keeper: " +
-          String(ctx.provider.id) +
+          String(providerId) +
           (rotated ? " 已轮换到新会话" : " 会话标记已注入") +
           "（该对话第 " +
           st.count +
@@ -1009,6 +1046,33 @@ export function onProvider(body, ctx) {
       ctx.state.__sk_sid = st.sid
     }
     return body
+  }
+}
+
+// 路由阶段（按 model 前缀判断供应商）：只处理 remote compact 请求。
+// 普通流量由 onProvider 处理；compact 走不到 onProvider，不在这里补就永远撞墙。
+export function onRequest(body, ctx) {
+  try {
+    if (!body || typeof body !== "object" || !ctx) return undefined
+    const kind = kindOf(body, ctx)
+    if (kind !== "responses") return undefined
+    // 认 compact：路径或摘要指令（magpie 的 remote compact 两者至少有一个）
+    const path = typeof ctx.path === "string" ? ctx.path : ""
+    if (!/\/compact\b/.test(path) && !isCompactRequest(body, kind)) return undefined
+    const providerId = providerIdOf(body, ctx)
+    if (!providerId) return undefined
+    return applyKeeper(body, ctx, providerId)
+  } catch (e) {
+    return undefined
+  }
+}
+
+// 请求即将发往某个供应商：完整处理（归档 + 标记 + 轮换）。
+// ctx.provider 有 id/name/account/model；ctx.protocol 是 agent 的 API 格式。
+export function onProvider(body, ctx) {
+  try {
+    if (!body || typeof body !== "object" || !ctx || !ctx.provider) return undefined
+    return applyKeeper(body, ctx, String(ctx.provider.id || ""))
   } catch (e) {
     return undefined // 出错时当作中间件不存在，请求按原样发送
   }
@@ -1101,6 +1165,7 @@ export const _internal = {
   countModelItems,
   ARCHIVE_START,
   state,
+  onRequest,
   onProvider,
   onEvent,
   onResponse,
